@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Runs a terminal program and prints its OSC 508 accessibility tree."""
+import base64, fcntl, hashlib, json, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, time
+COLS, ROWS = 140, 40
+KEYS = {'enter': '\r', 'return': '\r', 'tab': '\t', 'btab': '\x1b[Z', 'shift-tab': '\x1b[Z', 's-tab': '\x1b[Z', 'esc': '\x1b', 'escape': '\x1b',
+        'space': ' ', 'bspace': '\x7f', 'backspace': '\x7f', 'up': '\x1b[A', 'down': '\x1b[B', 'right': '\x1b[C', 'left': '\x1b[D',
+        'home': '\x1b[H', 'end': '\x1b[F', 'pageup': '\x1b[5~', 'pagedown': '\x1b[6~', 'delete': '\x1b[3~',
+        'f1': '\x1bOP', 'f2': '\x1bOQ', 'f3': '\x1bOR', 'f4': '\x1bOS'}
+CODES = dict(click=1, focus=2, expand=3, collapse=4, increment=5, decrement=6, scroll_into_view=7, scroll_up=8, scroll_down=9,
+             show_context_menu=10, dismiss=11)
+SOCK = '/tmp/ui-%s.sock' % hashlib.sha1(os.getcwd().encode()).hexdigest()[:12]
+
+def key(k):
+    if len(k) == 1: return k
+    n = re.sub(r'(?<=\w)\+(?=.)', '-', k.lower())
+    if n in KEYS: return KEYS[n]
+    m = re.fullmatch(r'(?:c|ctrl|control)-(.)', n)
+    if m: return chr(ord(m[1]) & 31)
+    if re.fullmatch(r'(?:m|alt)-(.)', n): return '\x1b' + k[-1]
+    raise ValueError('unknown key ' + k)
+
+class Session:
+    def __init__(s, cmd):
+        s.buf, s.nodes, s.root, s.focus, s.chunks, s.shown = b'', {}, None, None, b'', {}
+        s.exited = None
+        s.pid, s.fd = pty.fork()
+        if s.pid == 0:
+            os.environ['TERM'] = 'xterm-256color'
+            os.execvp('/bin/sh', ['/bin/sh', '-c', cmd])
+        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
+    def send(s, t):
+        os.write(s.fd, t.encode() if isinstance(t, str) else t)
+    def feed(s, d):
+        s.buf += d
+        pat = re.compile(rb'\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b\[([0-9;?>=$ ]*)([@-~])')
+        end = 0
+        for m in pat.finditer(s.buf):
+            end = m.end()
+            if m[1] is not None: s.osc(m[1])
+            else: s.csi(m[2], m[3])
+        rest = s.buf[end:]; i = rest.rfind(b'\x1b')
+        s.buf = rest[i:] if i >= 0 else b''
+    def csi(s, p, f):
+        if p == b'?2508$' and f == b'p': s.send('\x1b[?2508;2$y')
+        elif f == b'c' and p in (b'', b'0'): s.send('\x1b[?62;22c')
+        elif p == b'6' and f == b'n': s.send('\x1b[1;1R')
+        elif p == b'?2508' and f == b'h': s.send('\x1b[?508;1;1;1024;4096;10000;3y\x1b[?508;2y')
+        elif p == b'?2508' and f == b'l': s.nodes, s.root = {}, None
+    def osc(s, b):
+        if not b.startswith(b'508;'): return
+        parts = b.split(b';', 2)
+        kv = dict(x.split('=', 1) for x in parts[1].decode().split(':') if '=' in x)
+        if kv.get('t') == 'clear': s.nodes, s.root = {}, None
+        if kv.get('t') != 'update': return
+        if kv.get('n', '0') == '0': s.chunks = b''
+        s.chunks += parts[2] if len(parts) > 2 else b''
+        if kv.get('m') == '1': return
+        u = json.loads(base64.b64decode(s.chunks + b'=' * (-len(s.chunks) % 4)))
+        if u.get('full'): s.nodes = {}; s.root = u['root']
+        for n in u.get('nodes', []): 
+            s.nodes[n['id']] = n
+        s.focus = u.get('focus', s.focus)
+    def settle(s, quiet=.25, limit=5):
+        end, last = time.time() + limit, time.time()
+        while time.time() < end and time.time() - last < quiet:
+            if select.select([s.fd], [], [], .05)[0]:
+                try: d = os.read(s.fd, 65536)
+                except OSError: d = b''
+                if not d:
+                    try: s.exited = os.waitstatus_to_exitcode(os.waitpid(s.pid, 0)[1])
+                    except ChildProcessError: s.exited = 0
+                    return
+                s.feed(d); last = time.time()
+    def line(s, n):
+        o = [str(n['id']), n.get('role', 'generic')]
+        if n.get('label'): o.append(json.dumps(n['label'], ensure_ascii=False))
+        for k in ('value', 'description', 'placeholder'):
+            if n.get(k): o.append(k + '=' + json.dumps(n[k], ensure_ascii=False))
+        for k in ('selected', 'expanded', 'checked', 'disabled'):
+            if n.get(k) is not None and (n[k] or k != 'selected'): o.append(k if n[k] is True else '%s=%s' % (k, json.dumps(n[k])))
+        if n.get('pos') and n.get('size'): o.append('%d/%d' % (n['pos'], n['size']))
+        a = [x for x in n.get('actions', []) if x not in ('focus', 'set_selection', 'scroll_up', 'scroll_down')]
+        a += ['%d:%s' % (c['id'], c['label']) for c in n.get('custom_actions', [])]
+        if a: o.append('{' + ', '.join(a) + '}')
+        if n['id'] == s.focus: o.append('<focus>')
+        return ' '.join(o)
+    def lines(s):
+        out, stack = {}, [(s.root, 0)]
+        while stack:
+            i, d = stack.pop(); n = s.nodes.get(i)
+            if not n or n.get('hidden') or i in out: continue
+            out[i] = '  ' * d + s.line(n)
+            stack += [(c, d + 1) for c in reversed(n.get('children', []))]
+        return out
+    def show(s, full):
+        if s.exited is not None: return 'program exited with status %d' % s.exited
+        if s.root is None: return 'no tree'
+        now = s.lines(); old, s.shown = s.shown, now
+        if full: return '\n'.join(now.values())
+        bare = lambda l: re.sub(r' \{[^{}]*\}', '', l).strip()
+        ch = [l.strip() for i, l in now.items() if bare(old.get(i, '')) != bare(l)]
+        return '\n'.join(ch) or 'no change'
+    def run(s, a):
+        c, a = a[0], a[1:]
+        if c == 'key':
+            for k in [key(k) for k in a]:
+                s.send(k); s.settle(.06, 1)
+                if s.exited is not None: break
+        elif c == 'type': s.send(' '.join(a))
+        elif c == 'act':
+            i, do = int(a[0]), a[1] if len(a) > 1 else 'click'
+            if i not in s.nodes: return 'no element %d' % i
+            if do == 'set_value':
+                p = base64.b64encode(json.dumps({'value': a[2]}).encode()).decode()
+                s.send('\x1b]508;t=action:node=%d:do=set_value;%s\x1b\\' % (i, p))
+            else:
+                code = '12;%d' % int(do) if do.isdigit() else str(CODES[do])
+                s.send('\x1b[?508;4;%d;%d;%sy' % (i >> 16, i & 65535, code))
+        elif c != 'show': return 'unknown command ' + c
+        s.settle()
+        if s.root is None and s.exited is None: s.settle(1, 2)
+        return s.show(c == 'show')
+
+def serve(cmd):
+    s = Session(cmd); srv = socket.socket(socket.AF_UNIX)
+    if os.path.exists(SOCK): os.unlink(SOCK)
+    srv.bind(SOCK); srv.listen(1)
+    signal.alarm(1800)
+    try:
+        while True:
+            r = select.select([srv, s.fd] if s.exited is None else [srv], [], [], 30)[0]
+            if s.fd in r and s.exited is None and srv not in r: s.settle(.02, .1); 
+            if srv in r:
+                c, _ = srv.accept(); f = c.makefile('rw'); a = json.loads(f.readline())
+                if a[0] == 'stop': break
+                try:
+                    if a[0] == 'first':
+                        s.settle(.7, 2.5); end = time.time() + 8
+                        while s.exited is None and s.root is None and time.time() < end: s.settle(.5, 1)
+                        t = s.show(True)
+                    else: t = s.run(a)
+                except Exception as e: t = 'error: %s' % e
+                f.write(t + '\n'); f.flush(); f.close(); c.close()
+                if s.exited is not None or a[0] == 'first' and s.root is None: break  # without a tree, don't leave it running
+    finally:
+        os.path.exists(SOCK) and os.unlink(SOCK)
+        if s.exited is None: os.kill(s.pid, signal.SIGHUP)
+
+def ask(a, tries=1):
+    for n in range(tries):
+        c = socket.socket(socket.AF_UNIX)
+        try: c.connect(SOCK); break
+        except OSError:
+            if n == tries - 1: return 'nothing is running'
+            time.sleep(.1)
+    f = c.makefile('rw'); f.write(json.dumps(a) + '\n'); f.flush(); return f.read().rstrip('\n')
+
+if __name__ == '__main__':
+    a = sys.argv[1:] or ['show']
+    if a[0] == '__serve': serve(a[1])
+    elif a[0] == 'start':
+        if os.path.exists(SOCK): ask(['stop']); time.sleep(.2)
+        subprocess.Popen([sys.executable, __file__, '__serve', ' '.join(a[1:])], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(ask(['first'], 50))
+    else: print(ask(a))
