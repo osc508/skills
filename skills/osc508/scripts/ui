@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs a terminal program and prints its OSC 508 accessibility tree."""
-import base64, fcntl, hashlib, json, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, time
+import base64, fcntl, hashlib, json, os, pty, re, secrets, select, signal, socket, struct, subprocess, sys, termios, time
 COLS, ROWS = 140, 40
 KEYS = {'enter': '\r', 'return': '\r', 'tab': '\t', 'btab': '\x1b[Z', 'shift-tab': '\x1b[Z', 's-tab': '\x1b[Z', 'esc': '\x1b', 'escape': '\x1b',
         'space': ' ', 'bspace': '\x7f', 'backspace': '\x7f', 'up': '\x1b[A', 'down': '\x1b[B', 'right': '\x1b[C', 'left': '\x1b[D',
@@ -22,11 +22,12 @@ def key(k):
 class Session:
     def __init__(s, cmd):
         s.buf, s.nodes, s.root, s.focus, s.chunks, s.shown = b'', {}, None, None, b'', {}
-        s.exited = None
+        s.exited, s.key = None, None
         s.pid, s.fd = pty.fork()
         if s.pid == 0:
             os.environ['TERM'] = 'xterm-256color'
-            os.execvp('/bin/sh', ['/bin/sh', '-c', cmd])
+            # One argument is a shell command line. Several are a program and its arguments, which the shell mustn't read again.
+            os.execv('/bin/sh', ['/bin/sh', '-c'] + (cmd if len(cmd) == 1 else ['exec "$@"', 'sh'] + cmd))
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
     def send(s, t):
         os.write(s.fd, t.encode() if isinstance(t, str) else t)
@@ -38,18 +39,27 @@ class Session:
             end = m.end()
             if m[1] is not None: s.osc(m[1])
             else: s.csi(m[2], m[3])
-        rest = s.buf[end:]; i = rest.rfind(b'\x1b')
-        s.buf = rest[i:] if i >= 0 else b''
+        # Keep a sequence that isn't complete yet, also if only half of its ESC \ has arrived.
+        rest = re.search(rb'\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-9;?>=$ ]*)?\Z', s.buf[end:])
+        s.buf = rest[0] if rest else b''
     def csi(s, p, f):
         if p == b'?2508$' and f == b'p': s.send('\x1b[?2508;2$y')
         elif f == b'c' and p in (b'', b'0'): s.send('\x1b[?62;22c')
         elif p == b'6' and f == b'n': s.send('\x1b[1;1R')
-        elif p == b'?2508' and f == b'h': s.send('\x1b[?508;1;1;1024;4096;10000;3y\x1b[?508;2y')
-        elif p == b'?2508' and f == b'l': s.nodes, s.root = {}, None
+        elif p == b'?2508' and f == b'h':
+            # A new key for each session (section 6.2 of the spec). Only a program that reads this reply can know it, so it
+            # tells the program from text that is only printed, such as a file. Never print or log it.
+            k = [secrets.randbelow(65535) + 1 for _ in range(3)]
+            s.end(); s.key = '%d.%d.%d' % tuple(k)
+            s.send('\x1b[?508;1;1;1024;4096;10000;3;%d;%d;%dy\x1b[?508;2y' % tuple(k))
+        elif p == b'?2508' and f == b'l': s.end()
+    def end(s):
+        s.nodes, s.root, s.focus, s.chunks, s.key = {}, None, None, b'', None
     def osc(s, b):
         if not b.startswith(b'508;'): return
         parts = b.split(b';', 2)
-        kv = dict(x.split('=', 1) for x in parts[1].decode().split(':') if '=' in x)
+        kv = dict(x.split('=', 1) for x in parts[1].decode('latin-1').split(':') if '=' in x)
+        if s.key is None or kv.get('k') != s.key: return  # printed text, not the program
         if kv.get('t') == 'clear': s.nodes, s.root = {}, None
         if kv.get('t') != 'update': return
         if kv.get('n', '0') == '0': s.chunks = b''
@@ -157,10 +167,10 @@ def ask(a, tries=1):
 
 if __name__ == '__main__':
     a = sys.argv[1:] or ['show']
-    if a[0] == '__serve': serve(a[1])
+    if a[0] == '__serve': serve(a[1:])
     elif a[0] == 'start':
         if os.path.exists(SOCK): ask(['stop']); time.sleep(.2)
-        subprocess.Popen([sys.executable, __file__, '__serve', ' '.join(a[1:])], start_new_session=True,
+        subprocess.Popen([sys.executable, __file__, '__serve', *a[1:]], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(ask(['first'], 50))
     else: print(ask(a))
