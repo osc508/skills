@@ -1,6 +1,6 @@
 ---
 name: osc508
-description: Use to operate an interactive terminal program that supports OSC 508, such as the osc508 builds of fzf, lazygit and Posting.
+description: Use to operate an interactive terminal program that supports OSC 508, such as the osc508 builds of fzf, lazygit, OpenCode and Posting.
 ---
 
 `ui` is `scripts/ui` in this skill's folder.
